@@ -1,81 +1,119 @@
-import sys
+"""CLI and programmatic inference script for BuyerProof AI intent prediction."""
+
+from __future__ import annotations
+
 import json
+import sys
+import warnings
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
 import joblib
 import pandas as pd
-import warnings
 
-# Suppress sklearn warnings about feature names lacking during prediction to keep stdout clean for Node.js
+from features import build_features, validate_inputs
+
 warnings.filterwarnings("ignore", category=UserWarning)
 
-def main():
-    try:
-        # 1. Parse Input Arguments passed from Node.js child_process
-        if len(sys.argv) != 5:
-            raise ValueError("Expected 4 arguments: expected_price, preferred_price, interest_level, timeline_days")
-            
-        expected_price = float(sys.argv[1])
-        preferred_price = float(sys.argv[2])
-        interest_level = int(sys.argv[3])
-        timeline_days = int(sys.argv[4])
-        
-        # 2. Feature Engineering (Must match training logic exactly)
-        price_gap = expected_price - preferred_price
-        
-        # 3. Load the Pre-trained Model
-        model_path = 'intent_model.pkl'
-        try:
-            model = joblib.load(model_path)
-        except FileNotFoundError:
-            raise FileNotFoundError(f"Model file '{model_path}' not found. Run train.py first.")
-        
-        # 4. Predict Purchase Intent Score
-        # Create DataFrame to maintain feature names expected by the model
-        features = pd.DataFrame(
-            [[interest_level, price_gap, timeline_days]], 
-            columns=['interest_level', 'price_gap', 'timeline_days']
-        )
-        
-        # predict_proba returns [[prob_class_0, prob_class_1]]
-        intent_prob = model.predict_proba(features)[0][1]
-        intent_score = int(intent_prob * 100)
-        
-        # 5. Calculate Willingness to Pay (WTP) & Segment
-        # Ratio of the gap to the expected price
-        price_sensitivity = price_gap / expected_price if expected_price > 0 else 0
-        
-        # WTP Score Logic: Caps at 100, drops proportionally as preferred price drops
-        wtp_score = max(0, min(100, int(100 - (price_sensitivity * 100))))
-        
-        # Segmentation Logic
-        if price_sensitivity <= 0:
-            segment = "Premium / Low Friction"
-        elif price_sensitivity < 0.15:
-            segment = "Value-Driven Buyers"
-        else:
-            segment = "Highly Price Sensitive"
-            
-        # Business Recommendation Logic
-        if intent_score >= 70:
-            recommendation = "PROCEED"
-        elif intent_score >= 40:
-            recommendation = "VALIDATE FURTHER"
-        else:
-            recommendation = "RECONSIDER PRODUCT/PRICE"
+BASE_DIR = Path(__file__).resolve().parent
+MODEL_PATH = BASE_DIR / "intent_model.pkl"
 
-        # 6. Format Output for Node.js
-        result = {
-            "purchase_intent_score": intent_score,
-            "willingness_to_pay_score": wtp_score,
-            "buyer_segment": segment,
-            "business_recommendation": recommendation
-        }
-        
-        # Print JSON so Node.js child_process.stdout can capture it
+
+@lru_cache(maxsize=1)
+def load_model(model_path: Path = MODEL_PATH) -> Any:
+    """Load and cache the trained scikit-learn pipeline."""
+    if not model_path.exists():
+        raise FileNotFoundError(
+            f"Model file '{model_path}' not found. Run train.py first."
+        )
+    return joblib.load(model_path)
+
+
+def _classify_segment(price_sensitivity: float) -> str:
+    if price_sensitivity <= 0:
+        return "Premium / Low Friction"
+    if price_sensitivity < 0.15:
+        return "Value-Driven Buyers"
+    return "Highly Price Sensitive"
+
+
+def _classify_recommendation(intent_score: int) -> str:
+    if intent_score >= 70:
+        return "PROCEED"
+    if intent_score >= 40:
+        return "VALIDATE FURTHER"
+    return "RECONSIDER PRODUCT/PRICE"
+
+
+def _classify_confidence(intent_prob: float) -> str:
+    certainty = max(intent_prob, 1.0 - intent_prob)
+    if certainty >= 0.80:
+        return "High"
+    if certainty >= 0.65:
+        return "Medium"
+    return "Low"
+
+
+def predict_intent(
+    expected_price: float,
+    preferred_price: float,
+    interest_level: int,
+    timeline_days: int,
+    model: Any | None = None,
+) -> dict[str, Any]:
+    """Run feature engineering and predict purchase intent and WTP metrics."""
+    expected, preferred, interest, timeline = validate_inputs(
+        expected_price, preferred_price, interest_level, timeline_days
+    )
+
+    raw_df = pd.DataFrame(
+        [
+            {
+                "expected_price": expected,
+                "preferred_price": preferred,
+                "interest_level": interest,
+                "timeline_days": timeline,
+            }
+        ]
+    )
+    features_df = build_features(raw_df)
+
+    estimator = model if model is not None else load_model()
+    intent_prob = float(estimator.predict_proba(features_df)[0][1])
+    intent_score = int(round(intent_prob * 100))
+
+    price_sensitivity = (expected - preferred) / expected
+    wtp_score = max(0, min(100, int(round(100 - (price_sensitivity * 100)))))
+
+    return {
+        "purchase_intent_score": intent_score,
+        "purchase_intent_probability": round(intent_prob, 4),
+        "willingness_to_pay_score": wtp_score,
+        "price_discount_pct": round(price_sensitivity * 100, 2),
+        "buyer_segment": _classify_segment(price_sensitivity),
+        "business_recommendation": _classify_recommendation(intent_score),
+        "confidence_tier": _classify_confidence(intent_prob),
+    }
+
+
+def main() -> None:
+    try:
+        if len(sys.argv) != 5:
+            raise ValueError(
+                "Expected 4 arguments: expected_price, preferred_price, interest_level, timeline_days"
+            )
+
+        result = predict_intent(
+            expected_price=float(sys.argv[1]),
+            preferred_price=float(sys.argv[2]),
+            interest_level=int(sys.argv[3]),
+            timeline_days=int(sys.argv[4]),
+        )
         print(json.dumps(result))
-        
-    except Exception as e:
-        # Print error as JSON so backend handles it gracefully instead of crashing
-        print(json.dumps({"error": str(e)}))
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}))
+
 
 if __name__ == "__main__":
     main()
